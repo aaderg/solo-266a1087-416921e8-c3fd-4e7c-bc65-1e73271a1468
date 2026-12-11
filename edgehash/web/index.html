@@ -193,6 +193,108 @@
       </div>
     </section>
 
+    <!-- ============ 设备树 FDT ============ -->
+    <section class="card span-2" id="fdt-card">
+      <div class="card-head">
+        <h2>设备树 FDT v17（0xd00dfeed）· 检疫写入 / 基底叠 .dtbo 建包</h2>
+        <div class="toolbar">
+          <button class="btn btn-ghost" id="btn-fdt-refresh">刷新</button>
+          <button class="btn btn-ghost" id="btn-fdt-seed" title="写入合规与畸形示例包（base.dtb / sensor.dtbo / 各类坏包）">载入示例包</button>
+          <span class="hint" id="fdt-hint">仅 .dtb / .dtbo 包走检疫；坏包整体拒收，不写入任何状态</span>
+        </div>
+      </div>
+
+      <div class="fdt-grid">
+        <!-- 检疫写入 -->
+        <div class="fdt-panel">
+          <h3>检疫写入 .dtb / .dtbo</h3>
+          <p class="hint">先整包校验（魔数/头/块对齐/重叠/截断/标记/闭合/重名/非法重复 phandle），通过后才落盘。</p>
+          <div class="form-row">
+            <label>包 ID（需以 .dtb 或 .dtbo 结尾）
+              <input type="text" id="fdt-pid" placeholder="例如 board-rev-b.dtb" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label>预期版号
+              <input type="number" id="fdt-expected" value="0" min="0" />
+            </label>
+            <label>请求号
+              <input type="text" id="fdt-reqid" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label class="file-label">选择 .dtb / .dtbo 文件
+              <input type="file" id="fdt-file" accept=".dtb,.dtbo,application/octet-stream" />
+            </label>
+            <button class="btn btn-primary" id="btn-fdt-put">检疫并写入</button>
+          </div>
+          <pre class="receipt" id="fdt-receipt">选择文件后点击「检疫并写入」。</pre>
+        </div>
+
+        <!-- 叠层建包 -->
+        <div class="fdt-panel">
+          <h3>以存活基底叠 .dtbo 建包 / 升版</h3>
+          <p class="hint">基底与覆盖可来自本分片或跨分片包；构建时按请求记录的版号校验，异参/版号不符/基底已删或非 .dtb → 409。</p>
+          <div class="form-row">
+            <label>存活基底包（.dtb）
+              <select id="fdt-base-select"></select>
+            </label>
+            <label>基底版号（锁定）
+              <input type="number" id="fdt-base-version" value="1" min="1" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label>覆盖包（.dtbo，多选按顺序叠加）
+              <select id="fdt-overlay-select" multiple size="5"></select>
+            </label>
+          </div>
+          <div class="form-row">
+            <label>输出包 ID（留空=就地升版）
+              <input type="text" id="fdt-out-pid" placeholder="留空则对基底包 +1 版" />
+            </label>
+            <label>输出预期版号
+              <input type="number" id="fdt-out-expected" value="0" min="0" />
+            </label>
+          </div>
+          <div class="form-row">
+            <label>构建请求号
+              <input type="text" id="fdt-build-reqid" />
+            </label>
+            <button class="btn btn-primary" id="btn-fdt-build">叠加建包</button>
+          </div>
+          <pre class="receipt" id="fdt-build-receipt">构建回执（含合并报告、符号与保留内存）将显示在这里。</pre>
+        </div>
+      </div>
+
+      <div class="fdt-grid">
+        <!-- 包列表 -->
+        <div class="fdt-panel">
+          <h3>FDT 包</h3>
+          <div class="table-wrap">
+            <table class="data-table compact" id="fdt-table">
+              <thead><tr><th>包 ID</th><th>类型</th><th>状态</th><th>版号</th><th>字节</th><th>头校验</th><th>操作</th></tr></thead>
+              <tbody id="fdt-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <!-- 详情 -->
+        <div class="fdt-panel">
+          <h3>树 / 保留内存 / 符号 <span class="hint" id="fdt-detail-title"></span></h3>
+          <div id="fdt-detail" class="fdt-detail">在左侧选择一个包以查看。</div>
+        </div>
+      </div>
+
+      <div class="fdt-panel">
+        <h3>FDT 请求记录（拒收也常驻，重启不丢）</h3>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead><tr><th>请求号</th><th>状态</th><th>原因</th><th>偏移</th><th>参数摘要</th><th>时间</th></tr></thead>
+            <tbody id="fdt-requests-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ 事件流 ============ -->
     <section class="card span-2">
       <div class="card-head"><h2>集群事件流</h2><button class="btn btn-ghost" id="btn-events-refresh">刷新</button></div>

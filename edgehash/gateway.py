@@ -40,6 +40,7 @@ from .store import sha256_hex
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAX_BODY_BYTES = 256 * 1024 * 1024
+FDT_BODY_LIMIT = 4 * 1024 * 1024 + 64 * 1024
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -193,6 +194,11 @@ class GatewayApp:
 
         self.state = ClusterState(self.state_dir, initial, self.urls)
 
+        # Device-tree (.dtb/.dtbo) services: quarantine writes, overlay
+        # builds and the durable FDT request log.
+        from .fdt_service import FdtService
+        self.fdt = FdtService(self)
+
         self.rebalance_lock = threading.Lock()
         self.cond = threading.Condition()
         self.phase: Dict[int, str] = {}  # shard -> migrating|serving
@@ -222,6 +228,9 @@ class GatewayApp:
         items = list(self.events)
         items[-limit:] if limit else items
         return list(reversed(items[-limit:]))
+
+    def now_iso(self) -> str:
+        return iso_now()
 
     # ------------------------------------------------------- node transport
     def record_rtt(self, node_id: str, rtt_ms: float, ok: bool) -> None:
@@ -960,11 +969,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_body(self) -> bytes:
+    def _read_body(self, limit: int = MAX_BODY_BYTES) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
+        if length > limit:
             raise GatewayError(413, "BODY_TOO_LARGE",
-                               f"body exceeds {MAX_BODY_BYTES} bytes")
+                               f"body exceeds {limit} bytes")
         if length <= 0:
             return b""
         chunks = []
@@ -983,6 +992,102 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def _handle_gateway_error(self, exc: GatewayError) -> None:
         self._send_json(exc.status, exc.payload())
+
+    # --------------------------------------------------------------- FDT
+    @staticmethod
+    def _is_fdt_package(pid: str) -> bool:
+        lowered = pid.lower()
+        return lowered.endswith(".dtb") or lowered.endswith(".dtbo")
+
+    def _handle_fdt_get(self, path: str, query: Dict[str, List[str]]) -> None:
+        from .fdt_service import FdtRequestError
+        segments = [unquote(s) for s in path.split("/") if s]
+        # ['api','fdt', ...]
+        rest = segments[2:]
+        try:
+            if rest == ["packages"]:
+                self._send_json(200, {"ok": True,
+                                      "packages":
+                                      self.app.fdt.list_fdt_packages()})
+                return
+            if rest == ["requests"]:
+                limit = int(query.get("limit", ["100"])[0])
+                self._send_json(200, {"ok": True,
+                                      "requests":
+                                      self.app.fdt.request_records(limit)})
+                return
+            if rest == ["samples"]:
+                from .fdt import samples as fdt_samples
+                self._send_json(200, {
+                    "ok": True,
+                    "samples": [{"name": name, "description": desc,
+                                 "kind": fdt_samples.SAMPLE_KIND[name],
+                                 "valid": fdt_samples.is_valid_sample(name)}
+                                for name, desc in fdt_samples.SAMPLES.items()]})
+                return
+            if len(rest) == 2 and rest[0] == "packages":
+                self._send_json(200, self.app.fdt.detail(rest[1]))
+                return
+            if len(rest) == 3 and rest[0] == "validate":
+                version = None
+                if query.get("version"):
+                    version = int(query["version"][0])
+                self._send_json(200, self.app.fdt.validate_package(rest[1],
+                                                                   version))
+                return
+            self._send_json(404, {"ok": False, "error":
+                                   {"code": "NOT_FOUND", "message": path}})
+        except FdtRequestError as exc:
+            self._send_json(exc.status, exc.payload())
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error":
+                                   {"code": "BAD_REQUEST",
+                                    "message": str(exc)}})
+
+    def _handle_fdt_post(self, path: str, body: bytes) -> None:
+        from .fdt_service import FdtRequestError
+        segments = [unquote(s) for s in path.split("/") if s]
+        rest = segments[2:]
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}") \
+                if body else {}
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be an object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            self._send_json(400, {"ok": False, "error":
+                                   {"code": "BAD_JSON",
+                                    "message": str(exc)}})
+            return
+        try:
+            if rest == ["build"]:
+                if payload.get("seed_samples"):
+                    result = self.app.fdt.seed_samples(
+                        str(payload.get("request_id") or "seed"))
+                    self._send_json(200 if result["ok"] else 409, result)
+                    return
+                receipt = self.app.fdt.build(payload)
+                self._send_json(200, receipt)
+                return
+            if rest == ["validate"]:
+                pid = str(payload.get("package_id") or "")
+                if not pid:
+                    raise FdtRequestError(400, "MISSING_PACKAGE_ID",
+                                          "package_id is required")
+                version = payload.get("version")
+                self._send_json(200, self.app.fdt.validate_package(
+                    pid, int(version) if version is not None else None))
+                return
+            if rest == ["seed"]:
+                result = self.app.fdt.seed_samples(
+                    str(payload.get("request_id") or "seed"))
+                self._send_json(200 if result["ok"] else 409, result)
+                return
+            self._send_json(404, {"ok": False, "error":
+                                   {"code": "NOT_FOUND", "message": path}})
+        except FdtRequestError as exc:
+            self._send_json(exc.status, exc.payload())
+        except GatewayError as exc:
+            self._handle_gateway_error(exc)
 
     # --------------------------------------------------------------- GET
     def do_GET(self) -> None:  # noqa: N802
@@ -1024,6 +1129,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 items = self.app.list_packages(prefix, status_filter)
                 self._send_json(200, {"ok": True, "packages": items[:limit],
                                       "total": len(items)})
+                return
+            if path.startswith("/api/fdt/"):
+                self._handle_fdt_get(path, query)
                 return
             if path.startswith("/api/loadgen/"):
                 rest = path[len("/api/loadgen/"):]
@@ -1067,10 +1175,32 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if len(segments) != 3:
                     raise GatewayError(404, "NOT_FOUND", path)
                 pid = segments[2]
-                body = self._read_body()
+                body = self._read_body(
+                    FDT_BODY_LIMIT if self._is_fdt_package(pid)
+                    else MAX_BODY_BYTES)
                 headers = self._client_headers(
                     ("X-Request-Id", "X-Expected-Version", "X-Sha256",
                      "Content-Type"))
+                if self._is_fdt_package(pid):
+                    from .fdt_service import FdtRequestError
+                    try:
+                        expected_raw = headers.get("X-Expected-Version", "0")
+                        expected = int(expected_raw or 0)
+                    except ValueError:
+                        raise GatewayError(
+                            400, "INVALID_EXPECTED_VERSION",
+                            "X-Expected-Version must be a non-negative "
+                            "integer")
+                    try:
+                        receipt = self.app.fdt.quarantine_write(
+                            pid, body, headers.get("X-Request-Id", ""),
+                            expected, headers.get("X-Sha256"))
+                    except FdtRequestError as exc:
+                        self._send_json(exc.status, exc.payload())
+                        return
+                    self._send_json(200, receipt,
+                                    {"X-Fdt-Quarantined": "1"})
+                    return
                 result = self.app.forward_write("PUT", pid, body, headers)
                 self._send_upstream(result)
                 return
@@ -1135,6 +1265,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(200, {"ok": True,
                                       "health": self.app.probe_node(node_id)})
+                return
+            if path.startswith("/api/fdt/"):
+                self._handle_fdt_post(path, body)
                 return
             if path.startswith("/api/loadgen/"):
                 rest = path[len("/api/loadgen/"):]

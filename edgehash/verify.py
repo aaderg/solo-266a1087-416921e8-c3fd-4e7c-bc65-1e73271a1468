@@ -225,7 +225,147 @@ class VerifyRunner:
         except Exception as exc:
             self.fail("independent_blob_scan", repr(exc))
 
+        # 5) FDT packages: valid blobs parse, and every live .dtb base that
+        #    took part in a build is still a usable base for an overlay.
+        self._verify_fdt()
+
         return self._report()
+
+    def _verify_fdt(self) -> None:
+        print("\n[5] device-tree (.dtb/.dtbo) packages")
+        try:
+            listing = self.get_json(f"{self.gw}/api/fdt/packages")
+        except Exception as exc:
+            self.fail("fdt_package_list", repr(exc))
+            return
+        packages = listing.get("packages") or []
+        if not packages:
+            self.ok("fdt_packages", "no FDT packages present")
+            return
+        invalid: List[str] = []
+        bad_headers: List[str] = []
+        live = 0
+        for row in packages:
+            pid = row["package_id"]
+            if row.get("status") != "live":
+                continue
+            live += 1
+            try:
+                detail = self.get_json(
+                    f"{self.gw}/api/fdt/packages/{_enc(pid)}", timeout=30)
+            except Exception as exc:
+                invalid.append(f"{pid}: {exc}")
+                continue
+            if not detail.get("parsed"):
+                # Stored-but-invalid quarantine fixtures are expected: the
+                # console reports their rejection reason and offset.
+                rejection = detail.get("rejection") or {}
+                if not rejection.get("code") or rejection.get("offset") is None:
+                    invalid.append(f"{pid}: no rejection reason/offset")
+                continue
+            header = row.get("header") or {}
+            if header.get("valid") is not True:
+                bad_headers.append(pid)
+            summary = detail.get("summary") or {}
+            for key in ("node_count", "reserve", "symbols"):
+                if key not in summary:
+                    invalid.append(f"{pid}: missing {key}")
+        if invalid:
+            self.fail("fdt_live_packages_well_formed", "; ".join(invalid[:10]))
+        else:
+            self.ok("fdt_live_packages_well_formed",
+                    f"{live} live FDT package(s); invalid ones carry reason+"
+                    f"offset")
+        if bad_headers:
+            self.fail("fdt_headers_valid", ",".join(bad_headers[:10]))
+        else:
+            self.ok("fdt_headers_valid")
+
+        try:
+            records = self.get_json(f"{self.gw}/api/fdt/requests?limit=1000") \
+                .get("requests") or []
+        except Exception as exc:
+            self.fail("fdt_request_log", repr(exc))
+            return
+        build_ok = [r for r in records
+                    if (r.get("params") or {}).get("op") == "fdt-build"
+                    and r.get("status") == "ok"]
+        rejects = [r for r in records if r.get("status") == "rejected"]
+        # A conflicting re-use of an already-recorded request id must 409.
+        conflict_ok = False
+        if build_ok:
+            record = build_ok[0]
+            params = record.get("params") or {}
+            altered = {
+                "request_id": record["request_id"],
+                "base_package_id": params.get("base_package_id"),
+                "base_version": int(params.get("base_version") or 0) + 1,
+                "overlays": params.get("overlays"),
+                "output_package_id": params.get("output_package_id"),
+            }
+            try:
+                resp = request("POST", f"{self.gw}/api/fdt/build",
+                               body=json.dumps(altered).encode(),
+                               headers={"Content-Type": "application/json"},
+                               timeout=30)
+                conflict_ok = (resp.status == 409 and
+                               (_error_code(resp) == "REQUEST_ID_CONFLICT"))
+            except Exception as exc:
+                self.fail("fdt_request_id_conflict", repr(exc))
+        if rejects:
+            missing = [r for r in rejects
+                       if not (r.get("error") or {}).get("code")]
+            if missing:
+                self.fail("fdt_rejections_carry_reason",
+                          f"{len(missing)} rejected request(s) without code")
+            else:
+                self.ok("fdt_rejections_carry_reason",
+                        f"{len(rejects)} rejected request(s) recorded")
+        if build_ok and conflict_ok:
+            self.ok("fdt_request_id_conflict",
+                    "altered parameters under a used request id -> 409")
+        elif build_ok:
+            self.fail("fdt_request_id_conflict",
+                      "conflicting build request was not rejected")
+        if build_ok:
+            self.ok("fdt_builds_recorded",
+                    f"{len(build_ok)} successful build request(s)")
+            replay_fail = []
+            for record in build_ok[:5]:
+                params = record.get("params") or {}
+                try:
+                    resp = request(
+                        "POST", f"{self.gw}/api/fdt/build",
+                        body=json.dumps({
+                            "request_id": record["request_id"],
+                            "base_package_id": params.get("base_package_id"),
+                            "base_version": params.get("base_version"),
+                            "overlays": params.get("overlays"),
+                            "output_package_id": params.get("output_package_id"),
+                            "output_expected_version":
+                                params.get("output_expected_version"),
+                        }).encode(),
+                        headers={"Content-Type": "application/json"},
+                        timeout=60)
+                except Exception as exc:
+                    replay_fail.append(f"{record['request_id']}: {exc}")
+                    continue
+                try:
+                    body_json = resp.json()
+                except Exception:
+                    body_json = {}
+                if resp.status != 200 or not body_json.get(
+                        "idempotent_replay"):
+                    replay_fail.append(
+                        f"{record['request_id']}: {resp.status}")
+            if replay_fail:
+                self.fail("fdt_build_request_replay",
+                          "; ".join(replay_fail[:5]))
+            else:
+                self.ok("fdt_build_request_replay",
+                        "replayed build requests return original receipts")
+        else:
+            self.ok("fdt_builds_recorded", "no builds recorded")
 
     def _report(self) -> int:
         print("\n" + "=" * 72)

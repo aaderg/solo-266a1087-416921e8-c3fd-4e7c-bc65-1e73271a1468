@@ -6,6 +6,7 @@
 - **三台独立卷存储节点**（`node-1` / `node-2` / `node-3`）：每个节点一个独立数据卷，提供按分片的条件写/删、请求号幂等日志、SHA-256 验包、栅栏与分片导出/导入。
 - **并发压测端**（`loadgen`）：独立容器，持续并发执行建、条件改、条件删、删后重建、同号重提、读验，并暴露状态/审计/锚点重放 API。
 - **分片环扩缩切流网页**：环图、节点包数/字节/耗时、包读写删、压测状态与回执、副本归属对账、集群事件流。
+- **设备树 FDT（v17 / `0xd00dfeed`）**：`.dtb` / `.dtbo` 包检疫写入、以存活基底叠 `.dtbo` 建包或升版、跨分片互引叠加、完整校验（原因 + 偏移）与常驻请求记录。
 - 纯 Python 标准库实现，镜像基于 `python:3.11-slim`，**无需 pip 安装任何依赖**；整套服务可用 Docker Compose 启动。
 
 ## 一分钟跑起来（Docker Compose）
@@ -48,7 +49,7 @@ bash scripts/demo.sh            # 可调 SETTLE_BEFORE_SCALE / SETTLE_BETWEEN / 
 本机有 Python 3.11 即可（本仓库开发与验证环境即如此）：
 
 ```bash
-python3 -m unittest discover -s tests -v     # 环 + 存储语义单测（17 项）
+python3 -m unittest discover -s tests -v     # 环/存储 + FDT 解析/叠加/API 单测
 python3 tools/api_smoke.py                   # 需先有运行中的栈，默认 :8080
 bash scripts/local-e2e.sh                    # 自动 spawn 全部进程并跑完整个场景
 ```
@@ -133,7 +134,33 @@ POST   /api/loadgen/verify-anchors
 2. 各活动节点 `/internal/packages` 上报的实际副本（要求恰好 1 份且等于环主）；
 3. loadgen `/audit` 中压测端经网关读到的 `owner/version/sha256`。
 
-`edgehash.verify` 还会：调用 loadgen `/verify`（30 个旧请求号重放、138 个包全量 blob SHA 审计、每包提交版号集合为连续 `1..K` 且无重复=无双赢/无退版）、独立经网关全量读验每个存活包、检查每个活动节点存活包非空。
+`edgehash.verify` 还会：调用 loadgen `/verify`（30 个旧请求号重放、138 个包全量 blob SHA 审计、每包提交版号集合为连续 `1..K` 且无重复=无双赢/无退版）、独立经网关全量读验每个存活包、检查每个活动节点存活包非空，并核验全部 FDT 包（合法包可解析、树/保留内存/符号齐全，非法包带原因+偏移；构建请求号可重放且异参 409）。
+
+### 设备树 FDT v17（`0xd00dfeed`）
+
+`.dtb` / `.dtbo` 包走与其它二进制包相同的条件写/幂等/迁移通道，但在**写入前做整包检疫**，并提供叠层建包：
+
+- **检疫写入**：`PUT /api/packages/<id>.dtb|.dtbo` 先完整校验（不落任何状态）；通过后才按 `X-Request-Id` + `X-Expected-Version` + `X-Sha256` 走普通 CAS 写入。响应头 `X-Fdt-Quarantined: 1`。
+- **解析严格性**：坏魔数、声明总长不符/截断、结构/字符串/保留内存块未对齐或重叠越界、未知标记、未闭合节点、缺 `FDT_END`、填充坏、重名节点/属性、非法或重复 phandle、坏字符串表，均返回原因码与**字节偏移**（`offset`）。声明大小不受信任：4 字节请求声明 4 GiB 结构块在常数时间内拒收，内存不随声明增长。
+- **叠层建包**：`POST /api/fdt/build` 选一个**存活且已删除为否**的 `.dtb` 基底并锁定其版号，按顺序叠加一个或多个存活 `.dtbo`：
+  - 基底与覆盖均为可解析包；覆盖可来自**任一存活 `.dtb` 包或跨分片包**（网关按包 ID 路由到归属节点读取，构建在网关完成）。相邻包互相引用叠加时按基底符号解析外部修复，产物可继续作为下一包的基底。
+  - 叠加时把覆盖内部 phandle 上移到基底已用范围之上，并按基底 `__symbols__` / 覆盖 `__fixups__` 解析外部引用；缺失符号、缺失目标、修复越界、phandle 溢出或结果超 4 MiB 一律拒收（原因 + 偏移）。
+  - 合入非零保留内存、目标子树与覆盖新增符号，并**剥除** `__fixups__` / `__local_fixups__` / `__overlay__` 元数据，产物是**可继续叠加**的合法 `.dtb`；同名等长属性就地覆写时总长不增长。
+  - 指定 `output_package_id` 建新包（`expected=0`），或留空/与基底同名即**就地升版**（`expected=base_version` → `v+1`）。
+  - 异参复用请求号、版号不符、基底已删（`BASE_DELETED`）或非 `.dtb`（`BASE_NOT_DTB`）均返回 `409`，保原态。
+- **请求记录常驻**：通过或拒收的 FDT 请求（含原因与偏移）写入网关 `fdt-requests.json`，`GET /api/fdt/requests` 可查，网关重启后仍在。
+- **网页与接口**：控制台「设备树 FDT」面板可上传文件检疫写入、选基底/覆盖叠层建包、查看包列表与**保留内存 / 节点树 / 符号**、查看请求记录；点击「载入示例包」写入合规与畸形示例。
+
+```
+GET    /api/fdt/packages              列出 FDT 包（含头校验）
+GET    /api/fdt/packages/<pid>        头、摘要、保留内存、符号、节点树；坏包返回拒收原因+偏移
+GET    /api/fdt/validate/<pid>?version=  仅校验
+GET    /api/fdt/requests?limit=       常驻请求记录
+POST   /api/fdt/build                 {"request_id","base_package_id","base_version","overlays":[...],"output_package_id"?,"output_expected_version"?}
+POST   /api/fdt/seed                  写入示例包（含畸形样包）
+```
+
+示例包生成：`make fdt-samples`（或 `python -m edgehash.fdt.samples samples/fdt`）在 `samples/fdt/` 写出合规 `base.dtb` / `sensor.dtbo` 与 `bad_magic.dtb`、`truncated.dtb`、`overlap.dtb`、`dup_phandle.dtb`、`dup_property.dtb`、`huge_declared.dtb`、`bad_fixup.dtbo`、`phandle_overflow.dtbo` 等畸形样包。CLI 等价命令：`python -m edgehash.ctl fdt-seed | fdt-list | fdt-build ... | fdt-validate ...`。
 
 ## 容器与端口
 
@@ -170,14 +197,24 @@ edgehash/
   store.py           # 节点存储：CAS、幂等日志、墓碑、栅栏、导出/导入
   node_server.py     # 存储节点容器入口（HTTP）
   gateway.py         # 网关：路由、迁移编排、对账、网页托管、loadgen 代理
+  fdt_service.py     # FDT 检疫写入 / 叠层建包 / 常驻请求记录（网关侧）
+  fdt/
+    model.py         # FDT v17 严格解析 + 规范化序列化（原因+偏移，限额不按声明分配）
+    overlay.py       # .dtbo 叠加：phandle 上移、外部/本地修复、保留内存、符号、剥元数据
+    samples.py       # 合规与畸形样包生成（确定性）
+    errors.py        # 带偏移的 FdtError
   loadgen.py         # 并发压测端 + 状态/审计/锚点 API
-  verify.py          # 端到端验证器（verifier 容器命令）
-  ctl.py             # 网关 CLI
+  verify.py          # 端到端验证器（verifier 容器命令，含 FDT 检查）
+  ctl.py             # 网关 CLI（ring/reconcile/scale/drain/fdt-*）
   web/               # index.html + app.js + styles.css（原生 JS，含纯 JS SHA-256 回退）
 tools/
   api_smoke.py       # 公开 API 语义套件（可对任意已部署栈运行）
-  local_e2e.py       # 无 Docker 全流程进程级场景驱动
-tests/test_store.py  # 环/存储 17 项单测（含 32 线程同版竞争、迁移往返、读写删并发一致性）
+  local_e2e.py       # 无 Docker 全流程进程级场景驱动（含 FDT 检疫/跨分片叠加）
+tests/
+  test_store.py      # 环/存储单测（含 32 线程同版竞争、迁移往返、读写删并发一致性）
+  test_fdt.py        # FDT 解析/叠加单测（合规往返、各类畸形原因+偏移、等长覆写不涨、可续叠）
+  test_fdt_api.py    # 真实网关+节点上的 FDT HTTP 套件（检疫/建包/409/重启持久化）
+samples/fdt/         # make fdt-samples 生成的样包
 scripts/demo.sh      # Docker Compose 全场景演示 + 自动验证
 scripts/local-e2e.sh # 本地原生 E2E 入口
 Dockerfile           # 共享镜像（多角色 command 覆盖）

@@ -273,6 +273,11 @@ def main() -> int:
               st == 200 and recon_rb.get("ok") is True,
               json.dumps(recon_rb.get("summary", {}), ensure_ascii=False)[:400])
 
+        section("PHASE 3.5 — FDT quarantine + cross-shard overlay build under load")
+        fdt = run_fdt_scenario(GW_URL)
+        check("FDT quarantine/build scenario passes", fdt["ok"],
+              fdt.get("detail", ""))
+
         section("PHASE 4 — start node-3 and scale the ring in")
         n3 = Proc("node3", [sys.executable, "-m", "edgehash.node_server"],
                   base_env(NODE_ID="node-3", NODE_PORT=str(N3_PORT),
@@ -430,6 +435,110 @@ def _port_closed(port: int) -> bool:
         return True
     finally:
         s.close()
+
+
+def run_fdt_scenario(gateway_url: str) -> dict:
+    """Exercise FDT quarantine writes and a cross-shard overlay build.
+
+    The base and overlay package ids are chosen so they map to different
+    shards (and therefore different owners) under the initial ring, proving
+    the build pulls two live packages across shard ownership.  The produced
+    ``.dtb`` is then used as the base for a second stack, proving the output
+    is itself a reusable base.
+    """
+    sys.path.insert(0, str(ROOT))
+    from edgehash import ring
+    from edgehash.fdt import samples
+    import hashlib
+
+    placement = ring.placement_for_members(["node-1", "node-2"])
+    base_id = overlay_id = None
+    for index in range(1, 8):
+        candidate = f"fdt-e2e-base{index}.dtb"
+        for oindex in range(1, 8):
+            overlay = f"fdt-e2e-sensor{oindex}.dtbo"
+            if placement[ring.shard_of_key(candidate)] != \
+                    placement[ring.shard_of_key(overlay)]:
+                base_id, overlay_id = candidate, overlay
+                break
+        if base_id:
+            break
+    if not base_id:
+        return {"ok": False, "detail": "no cross-shard base/overlay pair"}
+
+    def put(pid, blob, req, expected=0):
+        sha = hashlib.sha256(blob).hexdigest()
+        req_obj = urllib.request.Request(
+            gateway_url + f"/api/packages/{pid}", data=blob, method="PUT",
+            headers={"X-Request-Id": req, "X-Expected-Version": str(expected),
+                     "X-Sha256": sha,
+                     "Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req_obj, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    st, body = put(base_id, samples.build_sample("base.dtb"),
+                   f"e2e-base-{base_id}")
+    if st != 200:
+        return {"ok": False, "detail": f"base write {st}: {body}"}
+    st, body = put(overlay_id, samples.build_sample("sensor.dtbo"),
+                   f"e2e-overlay-{overlay_id}")
+    if st != 200:
+        return {"ok": False, "detail": f"overlay write {st}: {body}"}
+
+    st, bad = put("fdt-e2e-bad.dtb", samples.build_sample("overlap.dtb"),
+                  "e2e-bad-write")
+    if st != 422 or (bad.get("error") or {}).get("reason") != "BLOCK_OVERLAP" \
+            or (bad.get("error") or {}).get("offset") is None:
+        return {"ok": False, "detail": f"bad blob not rejected: {st} {bad}"}
+    try:
+        with urllib.request.urlopen(
+                gateway_url + "/api/packages/fdt-e2e-bad.dtb", timeout=10):
+            return {"ok": False, "detail": "rejected blob became a package"}
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            return {"ok": False, "detail": f"bad pkg GET {exc.code}"}
+
+    out_id = "fdt-e2e-out.dtb"
+    payload = {"request_id": "e2e-build-1", "base_package_id": base_id,
+               "base_version": 1, "overlays": [overlay_id],
+               "output_package_id": out_id}
+    st, build = http("POST", gateway_url + "/api/fdt/build", payload,
+                     timeout=60)
+    if st != 200 or not build.get("ok"):
+        return {"ok": False, "detail": f"build failed {st}: {build}"}
+    summary = build.get("fdt", {}).get("summary", {})
+    if "sensor0" not in summary.get("symbols", {}) \
+            or len(summary.get("reserve", [])) < 2:
+        return {"ok": False, "detail": f"merge incomplete: {build['fdt']}"}
+    st, replay = http("POST", gateway_url + "/api/fdt/build", payload,
+                      timeout=60)
+    if st != 200 or not replay.get("idempotent_replay") \
+            or replay.get("sha256") != build.get("sha256"):
+        return {"ok": False, "detail": f"replay mismatch: {st} {replay}"}
+    st, conflict = http("POST", gateway_url + "/api/fdt/build",
+                        dict(payload, output_package_id="fdt-e2e-other.dtb"),
+                        timeout=60)
+    if st != 409 or (conflict.get("error") or {}).get("code") != \
+            "REQUEST_ID_CONFLICT":
+        return {"ok": False, "detail": f"conflict not detected: {st}"}
+
+    stack_id = "fdt-e2e-stacked.dtb"
+    st, stack = http("POST", gateway_url + "/api/fdt/build", {
+        "request_id": "e2e-build-2", "base_package_id": out_id,
+        "base_version": 1, "overlays": [overlay_id],
+        "output_package_id": stack_id}, timeout=60)
+    if st != 200 or not stack.get("ok"):
+        return {"ok": False, "detail": f"stack build failed {st}: {stack}"}
+    st, detail = http("GET", gateway_url + f"/api/fdt/packages/{stack_id}")
+    if st != 200 or not detail.get("parsed"):
+        return {"ok": False, "detail": f"stack detail {st}: {detail}"}
+    return {"ok": True,
+            "detail": f"base={base_id}@{build['fdt']['base_version']} "
+                      f"overlay={overlay_id} -> {out_id} v{build['version']} "
+                      f"then stacked -> {stack_id} v{stack['version']}"}
 
 
 def finish() -> int:

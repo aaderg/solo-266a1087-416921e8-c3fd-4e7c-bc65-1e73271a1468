@@ -255,6 +255,23 @@ tr.row-bad { background: rgba(239,68,68,.08); }
 
 .footer { text-align: center; color: var(--text-faint); font-size: 12px; padding: 18px; }
 
+/* ---------------- FDT ---------------- */
+.fdt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.fdt-panel { border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; background: rgba(12,20,38,.5); min-width: 0; }
+.fdt-panel h3 { margin: 0 0 8px; font-size: 13.5px; }
+.fdt-panel select[multiple] { width: 100%; font-family: var(--mono); font-size: 12px; }
+.fdt-detail { font-family: var(--mono); font-size: 11.5px; max-height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.fdt-tree { line-height: 1.5; }
+.fdt-tree .node-name { color: #9cc1ff; font-weight: 700; }
+.fdt-tree .prop-name { color: #c7d2fe; }
+.fdt-tree .prop-val { color: var(--text-dim); }
+.fdt-tree .phandle { color: #86efac; }
+.fdt-symbols { margin: 8px 0; }
+.fdt-chip { display: inline-block; border: 1px solid var(--border); background: #0c1426; border-radius: 7px; padding: 2px 8px; margin: 2px 4px 2px 0; font-size: 11px; }
+.fdt-chip b { color: #9cc1ff; }
+.fdt-reject { border: 1px solid #7f1d1d; background: rgba(239,68,68,.08); border-radius: 8px; padding: 8px 10px; color: #fecaca; font-family: var(--mono); font-size: 11.5px; }
+@media (max-width: 980px) { .fdt-grid { grid-template-columns: 1fr; } }
+
 /* ---------------- toast ---------------- */
 .toast {
   position: fixed; right: 22px; bottom: 22px; z-index: 50;

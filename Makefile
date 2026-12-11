@@ -1,4 +1,4 @@
-.PHONY: help test unit smoke local-e2e up up-full build down down-vols demo verify logs ps
+.PHONY: help test unit smoke local-e2e up up-full build down down-vols demo verify logs ps fdt-samples
 
 GATEWAY_PORT ?= 8080
 
@@ -6,6 +6,7 @@ help:
 	@echo "EdgeHash — consistent-hash sharded edge config package platform"
 	@echo ""
 	@echo "  make test        run stdlib unit tests (ring + store CAS/idempotency/migration)"
+	@echo "  make fdt-samples write the FDT compliant/malformed fixture files to samples/fdt/"
 	@echo "  make smoke       HTTP semantic smoke against a running stack (GATEWAY_URL env or :8080)"
 	@echo "  make local-e2e   full lifecycle scenario with native Python processes (no Docker)"
 	@echo "  make build       build the Docker image"
@@ -20,6 +21,9 @@ help:
 
 test unit:
 	python3 -m unittest discover -s tests -v
+
+fdt-samples:
+	python3 -m edgehash.fdt.samples samples/fdt
 
 smoke:
 	python3 tools/api_smoke.py "$${GATEWAY_URL:-http://127.0.0.1:$(GATEWAY_PORT)}"

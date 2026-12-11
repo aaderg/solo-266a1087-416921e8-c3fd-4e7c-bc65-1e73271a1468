@@ -8,6 +8,10 @@ needed on the host) and usable directly on a host with the package tree::
     python -m edgehash.ctl scale-out node-3
     python -m edgehash.ctl drain node-1
     python -m edgehash.ctl reconcile
+    python -m edgehash.ctl fdt-list
+    python -m edgehash.ctl fdt-seed
+    python -m edgehash.ctl fdt-build req-1 board.dtb 1 board-next.dtb sensor.dtbo
+    python -m edgehash.ctl fdt-validate board-next.dtb 2
 
 The commands call the exact same HTTP endpoints as the web console buttons.
 """
@@ -115,9 +119,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     if cmd == "packages":
         qs = f"?limit={args[0]}" if args else ""
         return get_path(f"/api/packages{qs}")
+    if cmd == "fdt-list":
+        return get_path("/api/fdt/packages")
+    if cmd == "fdt-validate":
+        if not args:
+            print("usage: fdt-validate <package_id> [version]", file=sys.stderr)
+            return 2
+        qs = f"?version={args[1]}" if len(args) > 1 else ""
+        return get_path(f"/api/fdt/validate/{args[0]}{qs}")
+    if cmd == "fdt-seed":
+        return post_action("/api/fdt/seed",
+                           {"request_id": args[0] if args else "seed-ctl"})
+    if cmd == "fdt-build":
+        # fdt-build <req-id> <base> <base-version> <out> <overlay> [overlay...]
+        if len(args) < 5:
+            print("usage: fdt-build <req> <base.dtb> <base_version> "
+                  "<out.dtb> <overlay.dtbo> [overlay.dtbo...]", file=sys.stderr)
+            return 2
+        req, base, version, out = args[0], args[1], args[2], args[3]
+        overlays = args[4:]
+        return post_action("/api/fdt/build", {
+            "request_id": req, "base_package_id": base,
+            "base_version": int(version), "output_package_id": out,
+            "overlays": overlays})
     print(f"unknown command: {cmd}", file=sys.stderr)
     print("commands: wait-health|ring|health|reconcile|scale-out [node]|"
-          "drain [node]|packages [limit]", file=sys.stderr)
+          "drain [node]|packages [limit]|fdt-list|"
+          "fdt-validate <pkg> [version]|fdt-seed [request-id]|"
+          "fdt-build <req> <base.dtb> <ver> <out.dtb> <overlay.dtbo>...",
+          file=sys.stderr)
     return 2
 
 

@@ -752,6 +752,237 @@ async function refreshHealth() {
   } catch (_) { /* ring refresh handles it */ }
 }
 
+/* ------------------------------ FDT panel ------------------------------- */
+let fdtPackages = [];
+let fdtSelectedBlob = null;
+
+function fdtShort(value, n = 24) {
+  return value == null ? '-' : (String(value).length > n ? `${String(value).slice(0, n)}…` : String(value));
+}
+
+function renderFdtPackages() {
+  const tbody = $('fdt-tbody');
+  tbody.innerHTML = fdtPackages.map((p) => {
+    const header = p.header || {};
+    const valid = header.valid === true;
+    const state = p.status === 'live' ? '存活' : '已删';
+    return `<tr data-fdt-pid="${esc(p.package_id)}">
+      <td class="mono">${esc(p.package_id)}</td>
+      <td><span class="status-tag ${p.kind === 'dtb' ? 'status-live' : 'status-deleted'}">${esc(p.kind)}</span></td>
+      <td>${state}</td>
+      <td class="mono">v${p.version ?? '-'}</td>
+      <td class="mono">${fmtBytes(p.size)}</td>
+      <td class="${valid ? 'consistent-yes' : 'consistent-no'}">${p.status !== 'live' ? '—' : (valid ? '✓ 头通过' : '✗ ' + esc(header.code || '坏包'))}</td>
+      <td><button class="btn btn-ghost btn-sm" data-fdt-detail="1">详情</button></td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="7" style="text-align:center;color:var(--text-faint)">暂无 FDT 包；点击右上「载入示例包」</td></tr>`;
+  tbody.querySelectorAll('tr[data-fdt-pid]').forEach((tr) => {
+    tr.querySelector('[data-fdt-detail]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      loadFdtDetail(tr.dataset.fdtPid);
+    });
+    tr.addEventListener('click', () => loadFdtDetail(tr.dataset.fdtPid));
+  });
+}
+
+function renderFdtSelectors() {
+  const baseSel = $('fdt-base-select');
+  const ovSel = $('fdt-overlay-select');
+  const live = fdtPackages.filter((p) => p.status === 'live');
+  const bases = live.filter((p) => p.kind === 'dtb');
+  const overlays = live.filter((p) => p.kind === 'dtbo');
+  baseSel.innerHTML = bases.map((p) =>
+    `<option value="${esc(p.package_id)}" data-version="${p.version}">${esc(p.package_id)} @ v${p.version}</option>`).join('')
+    || `<option value="">（暂无存活 .dtb）</option>`;
+  ovSel.innerHTML = overlays.map((p) =>
+    `<option value="${esc(p.package_id)}">${esc(p.package_id)} @ v${p.version}</option>`).join('')
+    || `<option value="">（暂无存活 .dtbo）</option>`;
+}
+
+function fdtTreeHtml(node, depth = 0) {
+  const pad = '  '.repeat(depth);
+  const props = (node.properties || []).map((p) => {
+    const cls = p.name === 'phandle' || p.name === 'linux,phandle' ? 'phandle' : 'prop-val';
+    return `${pad}  <span class="prop-name">${esc(p.name)}</span> = <span class="${cls}">${esc(p.display ?? p.value_hex)}</span> <span class="hint">[${p.length}B]</span>`;
+  }).join('\n');
+  const kids = (node.children || []).map((c) => fdtTreeHtml(c, depth + 1)).join('\n');
+  return `${pad}<span class="node-name">${esc(node.name)}</span>\n${props}${kids ? '\n' + kids : ''}`;
+}
+
+async function loadFdtDetail(pid) {
+  $('fdt-detail-title').textContent = pid;
+  $('fdt-detail').textContent = '解析中…';
+  try {
+    const res = await api(`/api/fdt/packages/${encPid(pid)}`);
+    const d = res.data || {};
+    if (!res.ok) {
+      $('fdt-detail').innerHTML = `<div class="fdt-reject">${esc(JSON.stringify(d, null, 2))}</div>`;
+      return;
+    }
+    if (!d.parsed) {
+      const rej = d.rejection || d.header || d;
+      $('fdt-detail').innerHTML = `<div class="fdt-reject"><b>拒收：${esc(rej.code || rej.reason || 'INVALID')}</b>
+        ${rej.offset != null ? ` @ 偏移 ${rej.offset}` : ''}<br>${esc(rej.message || d.reason || '')}</div>`;
+      return;
+    }
+    const s = d.summary || {};
+    const view = d.view || {};
+    const reserve = (s.reserve || []).map(([a, sz]) =>
+      `<span class="fdt-chip"><b>0x${Number(a).toString(16)}</b> + 0x${Number(sz).toString(16)}</span>`).join('') || '<span class="hint">（无保留内存）</span>';
+    const symbols = Object.entries(s.symbols || {}).map(([k, v]) =>
+      `<span class="fdt-chip"><b>${esc(k)}</b> → ${esc(v)}</span>`).join('') || '<span class="hint">（无符号表）</span>';
+    $('fdt-detail').innerHTML = `
+      <div class="fdt-symbols"><b>保留内存：</b>${reserve}</div>
+      <div class="fdt-symbols"><b>符号：</b>${symbols}</div>
+      <div class="hint">节点 ${s.node_count} · 属性 ${s.property_count} · 深度 ${s.max_depth} · 字符串表 ${s.string_table_bytes}B · 总长 ${s.source_size}B</div>
+      <div class="fdt-tree">${fdtTreeHtml(view.tree || {name: '/', properties: [], children: []})}</div>`;
+  } catch (e) {
+    $('fdt-detail').textContent = `详情加载失败：${e}`;
+  }
+}
+
+async function loadFdtRequests() {
+  try {
+    const res = await api('/api/fdt/requests?limit=40');
+    const rows = res.data?.requests || [];
+    $('fdt-requests-tbody').innerHTML = rows.map((r) => {
+      const err = r.error || {};
+      const params = r.params || {};
+      const summary = params.op === 'fdt-build'
+        ? `${params.base_package_id}@v${params.base_version} + ${(params.overlays || []).map((o) => o.package_id).join(', ')} → ${params.output_package_id}`
+        : `${params.package_id || ''} expected=${params.expected_version}`;
+      return `<tr class="${r.status === 'ok' ? '' : 'row-bad'}">
+        <td class="mono">${esc(fdtShort(r.request_id, 22))}</td>
+        <td>${r.status === 'ok' ? '✓ 通过' : '✗ 拒收'}</td>
+        <td class="mono">${esc(err.code || err.reason || '-')}</td>
+        <td class="mono">${err.offset != null ? err.offset : '-'}</td>
+        <td class="sha-cell">${esc(summary)}</td>
+        <td class="mono">${fmtTime(r.at)}</td>
+      </tr>`;
+    }).join('') || `<tr><td colspan="6" style="text-align:center;color:var(--text-faint)">暂无请求记录</td></tr>`;
+  } catch (_) { /* keep */ }
+}
+
+async function loadFdt() {
+  try {
+    const res = await api('/api/fdt/packages');
+    if (res.ok && res.data?.ok) {
+      fdtPackages = res.data.packages || [];
+      renderFdtPackages();
+      renderFdtSelectors();
+    }
+  } catch (_) { /* keep */ }
+  await loadFdtRequests();
+}
+
+async function onFdtFile(file) {
+  if (!file) return;
+  fdtSelectedBlob = new Uint8Array(await file.arrayBuffer());
+  $('fdt-receipt').textContent = `已选择 ${file.name} · ${fmtBytes(file.size)}；点击「检疫并写入」。`;
+}
+
+async function doFdtPut() {
+  if (!fdtSelectedBlob) return toast('请选择 .dtb/.dtbo 文件', 'err');
+  const pid = $('fdt-pid').value.trim();
+  if (!pid) return toast('请填写包 ID（以 .dtb 或 .dtbo 结尾）', 'err');
+  const expected = parseInt($('fdt-expected').value || '0', 10);
+  const reqId = $('fdt-reqid').value.trim() || uuid();
+  const sha = await sha256Hex(fdtSelectedBlob.buffer);
+  const headers = { 'X-Request-Id': reqId, 'X-Expected-Version': String(expected),
+    'X-Sha256': sha, 'Content-Type': 'application/octet-stream' };
+  try {
+    const res = await api(`/api/packages/${encPid(pid)}`, {
+      method: 'PUT', headers, body: fdtSelectedBlob });
+    $('fdt-receipt').className = `receipt ${res.ok ? 'ok' : 'err'}`;
+    $('fdt-receipt').textContent = `HTTP ${res.status}\n` + JSON.stringify(res.data, null, 2);
+    if (res.ok && res.data?.ok) {
+      toast(`检疫通过并写入 ${pid} → v${res.data.version}`, 'ok');
+      $('fdt-reqid').value = uuid();
+      $('fdt-expected').value = res.data.version;
+      await loadFdt();
+    } else {
+      const err = res.data?.error || {};
+      toast(`检疫拒收：${err.code || res.status}${err.offset != null ? ' @ ' + err.offset : ''}`, 'err');
+      await loadFdtRequests();
+    }
+  } catch (e) {
+    $('fdt-receipt').className = 'receipt err';
+    $('fdt-receipt').textContent = String(e);
+  }
+}
+
+async function doFdtBuild() {
+  const base = $('fdt-base-select').value;
+  if (!base) return toast('请选择存活 .dtb 基底', 'err');
+  const baseVersion = parseInt($('fdt-base-version').value || '0', 10);
+  const overlays = Array.from($('fdt-overlay-select').selectedOptions)
+    .map((o) => o.value).filter(Boolean);
+  if (!overlays.length) return toast('请选择至少一个 .dtbo 覆盖包', 'err');
+  const outPid = $('fdt-out-pid').value.trim();
+  const reqId = $('fdt-build-reqid').value.trim() || uuid();
+  const payload = {
+    request_id: reqId,
+    base_package_id: base,
+    base_version: baseVersion,
+    overlays,
+    output_expected_version: parseInt($('fdt-out-expected').value || '0', 10),
+  };
+  if (outPid) payload.output_package_id = outPid;
+  try {
+    const res = await api('/api/fdt/build', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    $('fdt-build-receipt').className = `receipt ${res.ok ? 'ok' : 'err'}`;
+    $('fdt-build-receipt').textContent = `HTTP ${res.status}\n` + JSON.stringify(res.data, null, 2);
+    if (res.ok) {
+      toast(`建包成功：${res.data.package_id} v${res.data.version}`, 'ok');
+      $('fdt-build-reqid').value = uuid();
+      await loadFdt();
+      loadFdtDetail(res.data.package_id);
+    } else {
+      const err = res.data?.error || {};
+      toast(`建包被拒：${err.code || res.status}`, 'err');
+      await loadFdtRequests();
+    }
+  } catch (e) {
+    $('fdt-build-receipt').className = 'receipt err';
+    $('fdt-build-receipt').textContent = String(e);
+  }
+}
+
+async function seedFdtSamples() {
+  try {
+    const res = await api('/api/fdt/seed', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: `seed-${uuid()}` }),
+    });
+    const n = res.data?.installed?.length || 0;
+    toast(res.ok ? `已载入 ${n} 个示例包` : '示例载入部分失败', res.ok ? 'ok' : 'warn');
+    await loadFdt();
+  } catch (e) { toast(`载入示例失败：${e}`, 'err'); }
+}
+
+function initFdt() {
+  $('fdt-reqid').value = uuid();
+  $('fdt-build-reqid').value = uuid();
+  $('btn-fdt-refresh').addEventListener('click', loadFdt);
+  $('btn-fdt-seed').addEventListener('click', seedFdtSamples);
+  $('fdt-file').addEventListener('change', (e) => onFdtFile(e.target.files[0]));
+  $('btn-fdt-put').addEventListener('click', doFdtPut);
+  $('btn-fdt-build').addEventListener('click', doFdtBuild);
+  $('fdt-base-select').addEventListener('change', () => {
+    const opt = $('fdt-base-select').selectedOptions[0];
+    if (opt?.dataset.version) $('fdt-base-version').value = opt.dataset.version;
+    const pid = $('fdt-base-select').value;
+    $('fdt-out-pid').value = '';
+    $('fdt-out-expected').value = 0;
+    if (pid) loadFdtDetail(pid);
+  });
+  $('fdt-overlay-select').addEventListener('dblclick', () => {});
+  loadFdt();
+}
+
 /* ------------------------------ wiring ---------------------------------- */
 function init() {
   $('f-reqid').value = uuid();
@@ -801,6 +1032,7 @@ function init() {
   refreshRing();
   loadPackages();
   refreshLoadStatus();
+  initFdt();
 }
 
 document.addEventListener('DOMContentLoaded', init);
