@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EdgeHash · 边缘配置包分片环控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">EH</div>
+      <div>
+        <h1>边缘配置包 · 一致性哈希分片环控制台</h1>
+        <p class="subtitle">在线扩缩容 · 条件更新 CAS · 请求号幂等 · SHA-256 验包 · 迁移对账</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span id="gw-pill" class="pill pill-unknown">网关检测中…</span>
+      <span class="pill pill-ghost">环纪元 <b id="ring-epoch">-</b></span>
+      <span class="pill pill-ghost" id="clock">--:--:--</span>
+      <button class="btn btn-ghost" id="btn-refresh-all" title="立即刷新">刷新</button>
+      <label class="auto"><input type="checkbox" id="auto-refresh" checked /> 自动刷新</label>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ============ 扩缩切流向导 ============ -->
+    <section class="card span-2" id="flow-card">
+      <div class="card-head">
+        <h2>扩缩切流向导（与压测并行执行）</h2>
+        <span class="hint">所有切流操作走网关同一套 API，页面按钮与 <code>edgehash.ctl</code> 等价</span>
+      </div>
+      <ol class="steps">
+        <li class="step" id="step-1">
+          <div class="step-no">1</div>
+          <div class="step-body">
+            <b>初启两台节点</b>
+            <span>node-1 / node-2 独立卷容器，压测端持续并发建改删读</span>
+          </div>
+          <span class="step-state" id="step-1-state">—</span>
+        </li>
+        <li class="step" id="step-2">
+          <div class="step-no">2</div>
+          <div class="step-body">
+            <b>扩容并入第三节点</b>
+            <span>仅迁移归属变化的分片；目标不可达则无损回退，环不变</span>
+          </div>
+          <button class="btn btn-primary" id="btn-scale-out">扩容并入 node-3</button>
+          <span class="step-state" id="step-2-state">待执行</span>
+        </li>
+        <li class="step" id="step-3">
+          <div class="step-no">3</div>
+          <div class="step-body">
+            <b>摘流下线首节点 node-1</b>
+            <span>将 node-1 全部分片迁出并清空其副本，环成员切换为 node-2/node-3</span>
+          </div>
+          <button class="btn btn-warn" id="btn-drain-node1">摘流下线 node-1</button>
+          <span class="step-state" id="step-3-state">待执行</span>
+        </li>
+        <li class="step" id="step-4">
+          <div class="step-no">4</div>
+          <div class="step-body">
+            <b>停止已下线节点容器并验证</b>
+            <span>宿主执行 <code>docker compose stop node1</code>（或演示脚本自动完成），随后对账</span>
+            <code class="cmd">docker compose stop node1</code>
+          </div>
+          <button class="btn btn-ok" id="btn-final-verify">运行最终对账验证</button>
+          <span class="step-state" id="step-4-state">待执行</span>
+        </li>
+      </ol>
+      <div id="op-result" class="op-result hidden"></div>
+    </section>
+
+    <!-- ============ 环可视化 ============ -->
+    <section class="card">
+      <div class="card-head">
+        <h2>一致性哈希环</h2>
+        <span class="hint">128 分片 · 每节点 160 虚拟节点 · 圆点颜色=归属</span>
+      </div>
+      <div class="ring-wrap">
+        <svg id="ring-svg" viewBox="0 0 400 400" role="img" aria-label="consistent hash ring"></svg>
+        <div class="ring-legend" id="ring-legend"></div>
+      </div>
+      <div class="ring-stats" id="ring-stats"></div>
+    </section>
+
+    <!-- ============ 节点 ============ -->
+    <section class="card">
+      <div class="card-head">
+        <h2>存储节点（独立卷）</h2>
+        <span class="hint">包数 / 字节 / 往返耗时来自网关探测与转发采样</span>
+      </div>
+      <div class="node-grid" id="node-grid"></div>
+    </section>
+
+    <!-- ============ 包管理 ============ -->
+    <section class="card span-2">
+      <div class="card-head">
+        <h2>配置包读写删</h2>
+        <div class="toolbar">
+          <input type="search" id="pkg-filter" placeholder="按包 ID 过滤…" />
+          <select id="pkg-status-filter">
+            <option value="all">全部状态</option>
+            <option value="live">仅存活</option>
+            <option value="deleted">仅已删墓碑</option>
+          </select>
+          <button class="btn btn-ghost" id="btn-pkg-refresh">刷新列表</button>
+        </div>
+      </div>
+
+      <div class="write-form">
+        <div class="form-row">
+          <label>包 ID
+            <input type="text" id="f-pid" placeholder="例如 cfg-00001 或 edge-demo-1" />
+          </label>
+          <label>请求号 X-Request-Id
+            <input type="text" id="f-reqid" />
+          </label>
+          <label>预期版号 X-Expected-Version
+            <input type="number" id="f-expected" value="0" min="0" />
+          </label>
+          <button class="btn btn-ghost" id="btn-fill-version" title="按当前包查询并填入最新版号">取当前版</button>
+        </div>
+        <div class="form-row">
+          <label class="file-label">二进制包文件（服务端校验 SHA-256）
+            <input type="file" id="f-file" />
+          </label>
+          <button class="btn btn-ghost" id="btn-sample-payload" type="button">生成示例二进制</button>
+          <div class="digest-box" id="digest-box">未选择文件</div>
+        </div>
+        <div class="form-row actions">
+          <button class="btn btn-primary" id="btn-put">写入 / 条件更新（PUT）</button>
+          <button class="btn btn-danger" id="btn-delete">条件删除（DELETE）</button>
+          <button class="btn btn-ghost" id="btn-replay-last">同号同参重提上次请求</button>
+          <button class="btn btn-ghost" id="btn-clear-form">清空</button>
+        </div>
+        <pre class="receipt" id="receipt-box">回执将显示在这里（含请求号、版号、SHA-256、归属节点与分片）。</pre>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="pkg-table">
+          <thead>
+            <tr>
+              <th>包 ID</th><th>状态</th><th>版号</th><th>SHA-256</th><th>字节</th>
+              <th>分片</th><th>归属节点</th><th>更新时间</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="pkg-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============ 压测端 ============ -->
+    <section class="card">
+      <div class="card-head">
+        <h2>并发压测端</h2>
+        <div class="toolbar">
+          <button class="btn btn-ghost" id="btn-load-refresh">刷新</button>
+          <button class="btn btn-ghost" id="btn-load-receipts">最近回执</button>
+          <button class="btn btn-ok" id="btn-load-verify">压测自检</button>
+        </div>
+      </div>
+      <div id="load-status" class="load-status">加载中…</div>
+      <div id="load-violations" class="violation-box hidden"></div>
+      <div id="load-receipts-box" class="table-wrap hidden">
+        <table class="data-table compact">
+          <thead><tr><th>时间</th><th>操作</th><th>包</th><th>请求号</th><th>结果</th><th>版</th><th>归属</th><th>ms</th></tr></thead>
+          <tbody id="receipts-tbody"></tbody>
+        </table>
+      </div>
+      <pre class="receipt hidden" id="load-verify-box"></pre>
+    </section>
+
+    <!-- ============ 对账 ============ -->
+    <section class="card span-2">
+      <div class="card-head">
+        <h2>副本归属对账（环归属 ↔ 节点实际副本 ↔ 压测回执观测）</h2>
+        <div class="toolbar">
+          <button class="btn btn-ok" id="btn-reconcile">执行对账</button>
+          <span class="hint" id="reconcile-time"></span>
+        </div>
+      </div>
+      <div id="reconcile-summary" class="recon-summary">尚未对账。扩缩切流完成后点击「执行对账」。</div>
+      <div class="table-wrap">
+        <table class="data-table compact" id="recon-table">
+          <thead>
+            <tr><th>包 ID</th><th>分片</th><th>环归属</th><th>实际副本节点</th>
+              <th>压测观测</th><th>版号</th><th>SHA-256</th><th>状态</th><th>判定</th></tr>
+          </thead>
+          <tbody id="recon-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============ 事件流 ============ -->
+    <section class="card span-2">
+      <div class="card-head"><h2>集群事件流</h2><button class="btn btn-ghost" id="btn-events-refresh">刷新</button></div>
+      <div id="event-log" class="event-log"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    EdgeHash demo · Python stdlib + Docker Compose · 写删带请求号与预期版号 · 迁移采用 栅栏→导出→导入校验→切换→清理
+  </footer>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

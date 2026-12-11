@@ -1,0 +1,278 @@
+"""End-to-end scenario verifier.
+
+Runs inside the ``verifier`` Compose service (or directly on a host with
+Python) after the scale-out/drain sequence and after the drained node
+container has been stopped.  It independently checks:
+
+1. gateway ring membership/health;
+2. gateway reconciliation (ring placement == unique node copies ==
+   load-generator observations);
+3. the load generator's own self-check (anchor request replay, full blob
+   SHA-256 audit, monotonic unique versions, no infra exhaustion);
+4. an independent full read of every live package through the gateway
+   (bytes + SHA-256 + version headers) and non-empty per-active-node sets.
+
+Exit code 0 means every invariant held.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from typing import Any, Dict, List
+
+from .httputil import TransportError, env, request
+
+
+class VerifyRunner:
+    def __init__(self, gateway_url: str, loadgen_url: str):
+        self.gw = gateway_url.rstrip("/")
+        self.lg = loadgen_url.rstrip("/")
+        self.failures: List[str] = []
+        self.passes: List[str] = []
+
+    def ok(self, name: str, detail: str = "") -> None:
+        self.passes.append(name)
+        print(f"  PASS  {name}" + (f" — {detail}" if detail else ""))
+
+    def fail(self, name: str, detail: str = "") -> None:
+        self.failures.append(f"{name}: {detail}")
+        print(f"  FAIL  {name} — {detail}")
+
+    def get_json(self, url: str, timeout: float = 30.0) -> Dict[str, Any]:
+        resp = request("GET", url, timeout=timeout)
+        if resp.status != 200:
+            raise RuntimeError(f"GET {url} -> {resp.status}: "
+                               f"{resp.body[:300]!r}")
+        return resp.json()
+
+    def post_json(self, url: str, timeout: float = 180.0) -> tuple[int, Dict[str, Any]]:
+        resp = request("POST", url, body=b"{}",
+                       headers={"Content-Type": "application/json"},
+                       timeout=timeout)
+        try:
+            return resp.status, resp.json()
+        except Exception:
+            return resp.status, {"raw": resp.body.decode("utf-8", "replace")}
+
+    def run(self) -> int:
+        print("=" * 72)
+        print("EdgeHash end-to-end verification")
+        print(f"gateway = {self.gw}")
+        print(f"loadgen = {self.lg}")
+        print("=" * 72)
+
+        # 1) gateway health + ring ---------------------------------------
+        print("\n[1] gateway ring")
+        try:
+            health = self.get_json(f"{self.gw}/api/health")
+            self.ok("gateway_health", f"epoch={health.get('epoch')} "
+                                      f"members={health.get('members')}")
+        except Exception as exc:
+            self.fail("gateway_health", str(exc))
+            return self._report()
+
+        try:
+            ring = self.get_json(f"{self.gw}/api/ring")
+            members = ring.get("members", [])
+            for node in ring.get("nodes", []):
+                print(f"      node {node['id']:<8} role={node['role']:<8} "
+                      f"reachable={node['reachable']} shards={node['owned_shards']:<3} "
+                      f"live={node['live_packages']:<4} bytes={node['bytes_live']} "
+                      f"rtt_avg={node['rtt_ms_avg']}")
+            if len(members) < 2:
+                self.fail("ring_members", f"expected >=2 members, got {members}")
+            else:
+                self.ok("ring_members", ",".join(members))
+        except Exception as exc:
+            self.fail("ring_fetch", str(exc))
+            ring = {}
+
+        # 2) load generator self-check ------------------------------------
+        print("\n[2] load generator self-check (anchors, audit, versions)")
+        try:
+            status, report = self.post_json(f"{self.lg}/verify", timeout=300)
+            if status == 200 and report.get("ok"):
+                self.ok("loadgen_self_check",
+                        f"run={report.get('run_id')} "
+                        f"elapsed={report.get('elapsed_seconds')}s")
+            else:
+                self.fail("loadgen_self_check",
+                          json.dumps(report.get("checks", report),
+                                     ensure_ascii=False)[:1200])
+            for check in report.get("checks", []):
+                if check.get("ok"):
+                    self.ok("lg/" + check["name"], str(check.get("detail"))[:300])
+                else:
+                    self.fail("lg/" + check["name"], str(check.get("detail"))[:800])
+            anchor = report.get("anchor_report", {})
+            failed_anchors = [r for r in anchor.get("results", [])
+                               if not r.get("ok")]
+            if anchor.get("ok"):
+                self.ok("old_request_ids_valid",
+                        f"{anchor.get('checked')} anchor requests replay to "
+                        f"original receipts")
+            else:
+                self.fail("old_request_ids_valid",
+                          json.dumps(failed_anchors[:5], ensure_ascii=False)[:1000])
+        except TransportError as exc:
+            self.fail("loadgen_verify", f"loadgen unreachable: {exc}")
+        except Exception as exc:
+            self.fail("loadgen_verify", repr(exc))
+
+        # 3) gateway reconciliation ---------------------------------------
+        print("\n[3] reconciliation (ring vs copies vs loadgen)")
+        try:
+            recon = self.get_json(f"{self.gw}/api/reconcile", timeout=60)
+            summary = recon.get("summary", {})
+            print("      summary:", json.dumps(summary, ensure_ascii=False))
+            if recon.get("ok"):
+                self.ok("reconcile_consistent",
+                        f"rows={summary.get('package_rows')} "
+                        f"live={summary.get('live_packages')} "
+                        f"mismatches={summary.get('mismatch_packages')}")
+            else:
+                bad_rows = [r for r in recon.get("rows", [])
+                            if not r.get("consistent")]
+                self.fail("reconcile_consistent",
+                          "; ".join(f"{r['package_id']}:{r['issues']}"
+                                    for r in bad_rows[:15]))
+            if summary.get("each_active_node_nonempty"):
+                self.ok("each_active_node_has_live_subset",
+                        json.dumps(summary.get("active_node_live_counts")))
+            else:
+                self.fail("each_active_node_has_live_subset",
+                          json.dumps(summary.get("active_node_live_counts")))
+        except Exception as exc:
+            self.fail("reconcile", repr(exc))
+
+        # 4) independent full blob scan through the gateway ---------------
+        print("\n[4] independent read/verify of every live package")
+        try:
+            listing = self.get_json(f"{self.gw}/api/packages?limit=10000")
+            packages = listing.get("packages", [])
+            live = [p for p in packages if p.get("status") == "live"]
+            deleted = [p for p in packages if p.get("status") == "deleted"]
+            per_node: Dict[str, int] = {}
+            bad: List[str] = []
+            concurrently_deleted = 0
+            for rec in live:
+                pid = rec["id"]
+                resp = request("GET",
+                               f"{self.gw}/api/packages/{_enc(pid)}/blob",
+                               timeout=60)
+                if resp.status == 410 or (resp.status == 404 and
+                                          _error_code(resp) in
+                                          ("PACKAGE_DELETED",
+                                           "PACKAGE_NOT_FOUND")):
+                    # The listing was a snapshot; the continuous workload may
+                    # have deleted this package in the meantime.  Confirm the
+                    # tombstone through metadata (deleted packages must never
+                    # serve bytes) and count it as a valid transition.
+                    try:
+                        meta_resp = request(
+                            "GET", f"{self.gw}/api/packages/{_enc(pid)}",
+                            timeout=30)
+                        meta_rec = meta_resp.json().get("package", {})
+                    except Exception:
+                        meta_rec = {}
+                    if meta_rec.get("status") == "deleted":
+                        concurrently_deleted += 1
+                        continue
+                    bad.append(f"{pid}: blob {resp.status} but meta status="
+                               f"{meta_rec.get('status')}")
+                    continue
+                if resp.status != 200:
+                    bad.append(f"{pid}: HTTP {resp.status}")
+                    continue
+                actual = hashlib.sha256(resp.body).hexdigest()
+                header_sha = resp.header("X-Sha256")
+                header_ver = int(resp.header("X-Pkg-Version") or 0)
+                # The blob response headers are authoritative for the bytes
+                # served.  The listing was taken slightly earlier, so under
+                # the continuous workload the version may have advanced; that
+                # is allowed as long as versions never regress and the
+                # served bytes are self-consistent.
+                if header_sha != actual:
+                    bad.append(f"{pid}: served sha {actual} != header {header_sha}")
+                if header_ver < int(rec["version"]):
+                    bad.append(f"{pid}: version regressed "
+                               f"header={header_ver} listing={rec['version']}")
+                if header_ver == int(rec["version"]) and header_sha != rec.get("sha256"):
+                    bad.append(f"{pid}: sha differs at same version "
+                               f"{header_sha} != {rec.get('sha256')}")
+                owner = resp.header("X-Owner-Node") or rec.get("node_id")
+                per_node[owner] = per_node.get(owner, 0) + 1
+            if not bad:
+                self.ok("all_live_bytes_and_versions_readable",
+                        f"{len(live)} listed live, {concurrently_deleted} "
+                        f"concurrently deleted during scan, "
+                        f"read {sum(per_node.values())} current blobs; "
+                        f"per-node={per_node}")
+            else:
+                self.fail("all_live_bytes_and_versions_readable",
+                          "; ".join(bad[:20]))
+            active = ring_members(self.gw)
+            empty = [m for m in active if per_node.get(m, 0) == 0]
+            if active and not empty:
+                self.ok("read_traffic_covers_each_active_node",
+                        json.dumps(per_node))
+            else:
+                self.fail("read_traffic_covers_each_active_node",
+                          f"active={active} per_node={per_node} empty={empty}")
+        except Exception as exc:
+            self.fail("independent_blob_scan", repr(exc))
+
+        return self._report()
+
+    def _report(self) -> int:
+        print("\n" + "=" * 72)
+        print(f"PASSED {len(self.passes)} check(s); FAILED {len(self.failures)}")
+        if self.failures:
+            print("\nFailure details:")
+            for item in self.failures:
+                print("  - " + item)
+            print("RESULT: FAIL")
+            return 1
+        print("RESULT: PASS — all invariants hold")
+        print("=" * 72)
+        return 0
+
+
+def ring_members(gateway_url: str) -> List[str]:
+    try:
+        return request("GET", f"{gateway_url}/api/ring", timeout=15).json() \
+            .get("members", [])
+    except Exception:
+        return []
+
+
+def _enc(pid: str) -> str:
+    from urllib.parse import quote
+    return quote(pid, safe="")
+
+
+def _error_code(resp) -> str | None:
+    try:
+        return (resp.json().get("error") or {}).get("code")
+    except Exception:
+        return None
+
+
+def main(argv: List[str] | None = None) -> int:
+    gateway_url = env("GATEWAY_URL", "http://127.0.0.1:8080") or \
+        "http://127.0.0.1:8080"
+    loadgen_url = env("LOADGEN_URL", "http://127.0.0.1:9090") or \
+        "http://127.0.0.1:9090"
+    if len(sys.argv) > 1:
+        gateway_url = sys.argv[1]
+    if len(sys.argv) > 2:
+        loadgen_url = sys.argv[2]
+    runner = VerifyRunner(gateway_url, loadgen_url)
+    return runner.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,176 @@
+# EdgeHash full stack.
+#
+# Default `docker compose up -d` starts exactly the initial topology described
+# in the task: the gateway, TWO independent-volume storage nodes (node-1,
+# node-2) and the continuous load generator.  node-3 is defined under the
+# `third` profile and is started by the scale-out step (the web button /
+# scripts/demo.sh run `docker compose --profile third up -d node3` before the
+# ring expansion).  The `verifier` one-shot service lives under the `verify`
+# profile.
+#
+# The gateway also has a best-effort Docker-socket integration: if the third
+# container already exists but is stopped, the scale-out API can start it via
+# the Docker Engine API.  When the target is genuinely unreachable the
+# scale-out aborts before touching any shard and returns TARGET_UNREACHABLE
+# (lossless rollback).
+
+name: edgehash
+
+services:
+  gateway:
+    build: .
+    image: edgehash:latest
+    container_name: edge-gateway
+    command: ["python", "-m", "edgehash.gateway"]
+    environment:
+      HTTP_HOST: "0.0.0.0"
+      HTTP_PORT: "8080"
+      STATE_DIR: /state
+      NODE_URLS: "node-1=http://node-1:8101,node-2=http://node-2:8102,node-3=http://node-3:8103"
+      INITIAL_MEMBERS: "node-1,node-2"
+      LOADGEN_URL: "http://loadgen:9090"
+      DOCKER_SOCK: /var/run/docker.sock
+      AUTO_START_CONTAINERS: "1"
+      NODE_CONTAINER_NAMES: "node-1=edge-node1,node-2=edge-node2,node-3=edge-node3"
+      LOG_HTTP: "${LOG_HTTP:-0}"
+    volumes:
+      - gateway-state:/state
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      node1:
+        condition: service_healthy
+      node2:
+        condition: service_healthy
+    networks: [edge-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 6s
+
+  node1:
+    build: .
+    image: edgehash:latest
+    container_name: edge-node1
+    command: ["python", "-m", "edgehash.node_server"]
+    environment:
+      NODE_ID: node-1
+      NODE_HOST: "0.0.0.0"
+      NODE_PORT: "8101"
+      DATA_DIR: /data
+      LOG_HTTP: "${LOG_HTTP:-0}"
+    volumes:
+      - node1-data:/data
+    networks: [edge-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 3s
+
+  node2:
+    build: .
+    image: edgehash:latest
+    container_name: edge-node2
+    command: ["python", "-m", "edgehash.node_server"]
+    environment:
+      NODE_ID: node-2
+      NODE_HOST: "0.0.0.0"
+      NODE_PORT: "8102"
+      DATA_DIR: /data
+      LOG_HTTP: "${LOG_HTTP:-0}"
+    volumes:
+      - node2-data:/data
+    networks: [edge-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8102/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 3s
+
+  node3:
+    build: .
+    image: edgehash:latest
+    container_name: edge-node3
+    profiles: ["third"]
+    command: ["python", "-m", "edgehash.node_server"]
+    environment:
+      NODE_ID: node-3
+      NODE_HOST: "0.0.0.0"
+      NODE_PORT: "8103"
+      DATA_DIR: /data
+      LOG_HTTP: "${LOG_HTTP:-0}"
+    volumes:
+      - node3-data:/data
+    networks: [edge-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8103/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 3s
+
+  loadgen:
+    build: .
+    image: edgehash:latest
+    container_name: edge-loadgen
+    command: ["python", "-m", "edgehash.loadgen"]
+    environment:
+      GATEWAY_URL: "http://gateway:8080"
+      STATUS_PORT: "9090"
+      DATA_DIR: /data
+      WORKERS: "${LOAD_WORKERS:-24}"
+      POOL_SIZE: "${LOAD_POOL_SIZE:-120}"
+      LOAD_DURATION_SECONDS: "${LOAD_DURATION_SECONDS:-0}"
+      INITIAL_MEMBERS: "node-1,node-2"
+      LOG_HTTP: "${LOG_HTTP:-0}"
+    volumes:
+      - loadgen-data:/data
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks: [edge-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:9090/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 10s
+
+  verifier:
+    build: .
+    image: edgehash:latest
+    container_name: edge-verifier
+    profiles: ["verify"]
+    command: ["python", "-m", "edgehash.verify", "http://gateway:8080", "http://loadgen:9090"]
+    environment:
+      GATEWAY_URL: "http://gateway:8080"
+      LOADGEN_URL: "http://loadgen:9090"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      loadgen:
+        condition: service_healthy
+    networks: [edge-net]
+    restart: "no"
+
+volumes:
+  gateway-state:
+  node1-data:
+  node2-data:
+  node3-data:
+  loadgen-data:
+
+networks:
+  edge-net:
+    driver: bridge

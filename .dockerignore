@@ -1,0 +1,14 @@
+.git
+.gitignore
+.runtime
+runtime
+**__pycache__
+**/*.pyc
+**/*.pyo
+tests
+tools
+scripts
+*.md
+Makefile
+.dockerignore
+docker-compose*.yml
